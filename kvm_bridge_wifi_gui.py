@@ -271,7 +271,7 @@ def enabled_vms(cfg: dict[str, str] | None = None) -> list[str]:
 
 
 def tap_for(vm: str) -> str:
-    """The tap of a VM's unbridged NIC, or '-'."""
+    """The tap of a VM's bridged NIC, or '-'."""
     try:
         result = subprocess.run(
             ["virsh", "-r", "-c", "qemu:///system", "domiflist", vm],
@@ -279,10 +279,33 @@ def tap_for(vm: str) -> str:
         )
     except (OSError, subprocess.SubprocessError):
         return "-"
+    rows = []
     for line in result.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[1] == "ethernet":
-            return parts[0]
+        if len(parts) >= 5 and parts[1] in (
+            "ethernet", "network", "bridge", "direct", "user"
+        ):
+            rows.append((parts[0], parts[1], parts[-1].lower()))
+    for iface, iftype, _mac in rows:
+        if iftype == "ethernet":
+            return iface
+    if not rows or core is None or not hasattr(core, "ethernet_mac_from_xml"):
+        return "-"
+    # A running VM whose NIC was converted on disk still uses its old NAT
+    # tap until it reboots; the daemon adopts it by matching MAC.
+    try:
+        xml = subprocess.run(
+            ["virsh", "-r", "-c", "qemu:///system", "dumpxml", "--inactive", vm],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "-"
+    want_mac = core.ethernet_mac_from_xml(xml)
+    if not want_mac:
+        return "-"
+    for iface, _iftype, mac in rows:
+        if mac == want_mac.lower():
+            return iface
     return "-"
 
 
@@ -517,9 +540,9 @@ class Window(Gtk.Window if Gtk is not None else object):
             if kind == "connected":
                 detail = f"{tap} → {', '.join(ips)}"
             elif kind == "guest-nic-down":
-                # The one that catches everybody: the bridge is fine, the
-                # guest never configured its second card.
-                detail = f"{tap} → the guest's 2nd NIC is down / has no DHCP"
+                # The bridge is fine; the guest's card is down or has no
+                # DHCP client running.
+                detail = f"{tap} → guest NIC down / no DHCP client"
             elif kind == "no-lease":
                 detail = f"{tap} → waiting for a DHCP lease"
             elif kind == "stopped":

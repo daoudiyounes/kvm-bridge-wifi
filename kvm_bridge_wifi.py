@@ -32,7 +32,8 @@ Requirements
 ------------
   * root (raw sockets, promisc on the tap)
   * Python 3.10+
-  * the VM NIC must be an *unbridged* tap:  <interface type='ethernet'>
+  * the VM's main NIC is converted to an *unbridged* tap
+    (<interface type='ethernet'>), keeping its MAC and PCI address
   * the AP must allow client-to-client traffic for the guest's subnet
     (client isolation, if enabled, blocks it -- same as VirtualBox)
 
@@ -73,6 +74,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 # --------------------------------------------------------------------------
 # constants
@@ -106,6 +108,7 @@ REFRESH_SECONDS = 60.0  # gratuitous-ARP refresh interval
 CONFIG_PATH = "/etc/kvm-bridge-wifi/kvm-bridge-wifi.conf"
 STATE_DIR = "/var/lib/kvm-bridge-wifi"
 STATE_PATH = f"{STATE_DIR}/state.json"
+NIC_BACKUP_PATH = f"{STATE_DIR}/nics.json"
 INSTALL_DIR = "/usr/local/lib/kvm-bridge-wifi"
 BIN_PATH = "/usr/local/bin/kvm-bridge-wifi"
 GUI_BIN_PATH = "/usr/local/bin/kvm-bridge-wifi-gui"
@@ -199,6 +202,27 @@ def if_mac(ifname: str) -> bytes:
 
 def if_exists(ifname: str) -> bool:
     return os.path.exists(f"/sys/class/net/{ifname}")
+
+
+def if_master(ifname: str) -> str | None:
+    """The bridge this interface is enslaved to, if any."""
+    try:
+        target = os.readlink(f"/sys/class/net/{ifname}/master")
+    except OSError:
+        return None
+    return os.path.basename(target)
+
+
+def set_master(ifname: str, master: str | None) -> bool:
+    """Attach an interface to a Linux bridge, or detach it when master is None."""
+    command = ["ip", "link", "set", "dev", ifname]
+    command += ["master", master] if master else ["nomaster"]
+    try:
+        return subprocess.run(
+            command, check=False, capture_output=True
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def if_ipv4_addrs(ifname: str) -> list[bytes]:
@@ -527,10 +551,14 @@ def vm_exists(vm: str) -> bool:
 
 def tap_for_vm(vm: str) -> str | None:
     """
-    Ask libvirt which tap belongs to the VM's type='ethernet' NIC.
+    Ask libvirt which tap belongs to the VM's bridged NIC.
 
     `domiflist` prints one row per NIC: <iface> <type> <source> <model> <mac>.
-    For a type='ethernet' NIC the interface column is the tap we want.
+    A type='ethernet' NIC is already a free tap.  A VM that was bridged while
+    running still has its old libvirt-network (e.g. NAT) NIC live until it
+    reboots, even though its persistent config was converted to ethernet;
+    matching the persistent MAC lets us take over that existing tap without
+    requiring a restart or a second NIC inside the guest.
     """
     try:
         result = virsh(["domiflist", vm])
@@ -538,11 +566,38 @@ def tap_for_vm(vm: str) -> str | None:
         return None
     if result.returncode != 0:
         return None
+    rows: list[tuple[str, str, str]] = []
     for line in result.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[1] == "ethernet":
-            return parts[0]
+        if len(parts) >= 5 and parts[1] in (
+            "ethernet", "network", "bridge", "direct", "user"
+        ):
+            rows.append((parts[0], parts[1], parts[-1].lower()))
+    for iface, iftype, _mac in rows:
+        if iftype == "ethernet":
+            return iface
+    if not rows:
+        return None
+    want_mac = persistent_ethernet_mac(vm)
+    if not want_mac:
+        return None
+    for iface, _iftype, mac in rows:
+        if mac == want_mac.lower():
+            return iface
     return None
+
+
+def vm_dumpxml(vm: str, persistent: bool = True) -> str | None:
+    args = ["dumpxml", vm]
+    if persistent:
+        args.insert(1, "--inactive")
+    try:
+        result = virsh(args)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
 
 
 def vm_has_ethernet_nic(vm: str, persistent: bool = True) -> bool:
@@ -551,14 +606,184 @@ def vm_has_ethernet_nic(vm: str, persistent: bool = True) -> bool:
     persistent=True asks about the saved config (what survives a restart);
     persistent=False asks about the running domain.
     """
-    args = ["dumpxml", vm]
-    if persistent:
-        args.insert(1, "--inactive")
-    try:
-        xml = virsh(args).stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
+    xml = vm_dumpxml(vm, persistent) or ""
     return "type='ethernet'" in xml
+
+
+def ethernet_mac_from_xml(xml_text: str) -> str | None:
+    """MAC address of the first type='ethernet' interface in domain XML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except (ET.ParseError, TypeError):
+        return None
+    for iface in root.findall("./devices/interface"):
+        if iface.get("type") != "ethernet":
+            continue
+        mac = iface.find("mac")
+        if mac is not None and mac.get("address"):
+            return mac.get("address")
+    return None
+
+
+def persistent_ethernet_mac(vm: str) -> str | None:
+    xml = vm_dumpxml(vm, persistent=True)
+    return ethernet_mac_from_xml(xml) if xml else None
+
+
+# Interface types that mean "attached to some virtual network" rather than a
+# plain tap.  On a Wi-Fi-only host none of them can carry the guest's own MAC,
+# so the VM's main card is converted to type='ethernet'.
+CONVERTIBLE_NIC_TYPES = ("network", "bridge", "direct", "user")
+
+
+def _strip_network_fields(iface: ET.Element) -> None:
+    """Turn an interface element into a valid type='ethernet' one in place."""
+    iface.set("type", "ethernet")
+    for attr in ("managed", "portgroup", "profileid"):
+        iface.attrib.pop(attr, None)
+    for child in list(iface):
+        if child.tag in (
+            "source", "target", "backend", "virtualport", "vlan",
+            "filterref", "teaming", "alias",
+        ):
+            iface.remove(child)
+
+
+def _interface_mac(iface: ET.Element) -> str | None:
+    mac = iface.find("mac")
+    if mac is not None:
+        address = mac.get("address")
+        if address:
+            return address
+    return None
+
+
+def convert_nic_to_ethernet(
+    xml_text: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Convert the VM's first network NIC into a direct tap.
+
+    Returns (new_xml, mac, original_interface_xml), or (None, None, None) when
+    there is no convertible NIC.  Keeping the MAC, model and PCI address means
+    the guest sees exactly the same network card after a reboot, so its
+    existing DHCP configuration (eth0, netplan, NetworkManager, ...) just
+    keeps working.  That is what makes this work for any guest OS instead of
+    only ones whose second NIC was configured by hand.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except (ET.ParseError, TypeError):
+        return None, None, None
+    devices = root.find("devices")
+    if devices is None:
+        return None, None, None
+    target = None
+    for iface in devices.findall("interface"):
+        if iface.get("type") in CONVERTIBLE_NIC_TYPES:
+            target = iface
+            break
+    if target is None:
+        return None, None, None
+    mac = _interface_mac(target)
+    original_xml = ET.tostring(target, encoding="unicode")
+    _strip_network_fields(target)
+    return ET.tostring(root, encoding="unicode"), mac, original_xml
+
+
+def replace_extra_nic_with_primary(
+    xml_text: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Move bridging from an extra ethernet NIC to the VM's main NIC.
+
+    Older versions added a second type='ethernet' card.  Guests usually only
+    configure their first card, so this migrates such a VM: drop the extra
+    ethernet interfaces and convert the primary network interface instead.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except (ET.ParseError, TypeError):
+        return None, None, None
+    devices = root.find("devices")
+    if devices is None:
+        return None, None, None
+    target = None
+    for iface in devices.findall("interface"):
+        if iface.get("type") in CONVERTIBLE_NIC_TYPES:
+            target = iface
+            break
+    if target is None:
+        return None, None, None
+    mac = _interface_mac(target)
+    original_xml = ET.tostring(target, encoding="unicode")
+    for iface in list(devices.findall("interface")):
+        if iface is not target and iface.get("type") == "ethernet":
+            devices.remove(iface)
+    _strip_network_fields(target)
+    return ET.tostring(root, encoding="unicode"), mac, original_xml
+
+
+def restore_nic_xml(xml_text: str, original_interface_xml: str) -> str | None:
+    """Replace the converted ethernet NIC with the saved original definition."""
+    try:
+        root = ET.fromstring(xml_text)
+        original = ET.fromstring(original_interface_xml)
+    except (ET.ParseError, TypeError):
+        return None
+    devices = root.find("devices")
+    if devices is None:
+        return None
+    wanted_mac = _interface_mac(original)
+    target = None
+    fallback = None
+    for iface in devices.findall("interface"):
+        if iface.get("type") != "ethernet":
+            continue
+        if fallback is None:
+            fallback = iface
+        mac = _interface_mac(iface)
+        if wanted_mac and mac and mac.lower() == wanted_mac.lower():
+            target = iface
+            break
+    if target is None and wanted_mac is None:
+        target = fallback
+    if target is None:
+        return None
+    index = list(devices).index(target)
+    devices.remove(target)
+    devices.insert(index, original)
+    return ET.tostring(root, encoding="unicode")
+
+
+def load_nic_backups(path: str = NIC_BACKUP_PATH) -> dict[str, str]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_nic_backups(backups: dict[str, str], path: str = NIC_BACKUP_PATH) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(backups, fh, indent=2)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log(f"could not save NIC backup: {exc}")
+
+
+def remember_nic_backup(vm: str, original_interface_xml: str) -> None:
+    backups = load_nic_backups()
+    backups[vm] = original_interface_xml
+    save_nic_backups(backups)
+
+
+def forget_nic_backup(vm: str) -> None:
+    backups = load_nic_backups()
+    if backups.pop(vm, None) is not None:
+        save_nic_backups(backups)
 
 
 def load_state(path: str = STATE_PATH) -> dict:
@@ -918,6 +1143,9 @@ class WiFiBridge:
         self._stop = threading.Event()
         self._stopped = False
         self._stop_lock = threading.Lock()
+        # Set when we take over a tap that libvirt still has attached to its
+        # NAT bridge (virbr0); remembered so stopping can hand it back.
+        self._previous_master: str | None = None
         # Set when the tap or uplink vanishes, so the supervisor can tell
         # "the VM was shut down" apart from "we were asked to stop".
         self.tap_lost = False
@@ -943,6 +1171,24 @@ class WiFiBridge:
     # -- setup ------------------------------------------------------------
 
     def _setup_tap(self) -> None:
+        # A running VM whose NIC was converted in its persistent config still
+        # has its live tap enslaved to libvirt's NAT bridge (virbr0) until it
+        # reboots.  Detach it first: otherwise libvirt's dnsmasq races the
+        # real router for DHCP, and the tap is not exclusively ours.
+        if not self.dry_run:
+            master = if_master(self.guest)
+            if master:
+                if set_master(self.guest, None):
+                    self._previous_master = master
+                    log(
+                        f"detached {self.guest} from {master}; "
+                        "taking over the VM's existing network card"
+                    )
+                else:
+                    log(
+                        f"warning: could not detach {self.guest} from {master}; "
+                        "two DHCP servers may answer the guest"
+                    )
         # Guest -> host packets arrive on the tap with a source address that
         # the host routes back out the uplink; strict rp_filter would drop
         # them.  Loose/strict both work with this off, and it is tap-local.
@@ -1433,6 +1679,9 @@ class WiFiBridge:
             set_promisc(self.guest, False)
         except OSError:
             pass
+        if self._previous_master and not self.tap_lost and if_exists(self.guest):
+            if set_master(self.guest, self._previous_master):
+                log(f"re-attached {self.guest} to {self._previous_master}")
         log(
             "stopped: {guest->lan} guest->lan, {lan->guest} lan->guest, "
             "{arp_local} local ARP, {dropped} dropped, "
@@ -1685,10 +1934,9 @@ def vm_health(vm: str, tap: str | None, ips: list[str]) -> tuple[str, str]:
     Work out why a VM is or is not bridged, as (state, advice).
 
     The interesting case is a live tap with no traffic at all.  That means
-    the guest itself never brought its second NIC up, which is the single
-    most common reason this project "does not work": cloud images such as
-    Ubuntu's configure only the first interface, so the new NIC sits there
-    with no DHCP client.
+    the guest itself never brought its network card up or has no DHCP client
+    running.  Fresh Alpine live media is the classic example: it boots with
+    nothing configured until setup-alpine or udhcpc is run.
     """
     if not vm_exists(vm):
         return "deleted", "this VM no longer exists -- run: sudo kvm-bridge-wifi prune"
@@ -1707,9 +1955,11 @@ def vm_health(vm: str, tap: str | None, ips: list[str]) -> tuple[str, str]:
 
     if tap_rx_packets(tap) == 0:
         return "guest-nic-down", (
-            "the guest's second network card is down or has no DHCP client. "
-            "Inside the guest run: ip link set <iface> up, then request a "
-            "lease (dhclient <iface>, or configure it in netplan/NetworkManager)"
+            "the guest's network card is down or has no DHCP client. Inside "
+            "the guest run: ip link set <iface> up, then request a lease -- "
+            "udhcpc -i <iface> (Alpine), dhclient <iface> (Debian/Ubuntu), "
+            "or configure it in netplan/NetworkManager. On Alpine live media, "
+            "setup-alpine does this for eth0."
         )
 
     return "no-lease", "traffic is flowing but no address yet -- check the AP allows DHCP"
@@ -1881,27 +2131,85 @@ def _install_desktop_entry(source_dir: str | None = None, use_gui: bool = True) 
             subprocess.run(tool, check=False, capture_output=True)
 
 
-def add_nic_to_vm(vm: str) -> int:
-    """Add a persistent type='ethernet' NIC so it survives VM restarts."""
+def _define_vm_xml(vm: str, xml: str) -> int:
+    handle = tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False)
+    handle.write(xml)
+    handle.close()
+    try:
+        result = virsh(["define", handle.name])
+    finally:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+    if result.returncode != 0:
+        log(f"could not update {vm}: {result.stderr.strip()}")
+        return 1
+    return 0
+
+
+def add_nic_to_vm(vm: str, replace: bool = False) -> int:
+    """Make the VM's main NIC an unbridged tap that survives restarts.
+
+    Converting the card the guest already uses (instead of adding a second
+    one) is what makes this work with any guest OS: its existing DHCP setup
+    on eth0 keeps working without editing netplan, interfaces, or
+    NetworkManager inside the VM.  MAC, model and PCI address are preserved.
+    """
     if not vm_exists(vm):
         log(f"no such libvirt domain: {vm}")
         return 1
 
-    if vm_has_ethernet_nic(vm, persistent=True):
-        log(f"{vm} already has a persistent ethernet NIC -- nothing to change")
+    running = vm_running(vm)
+    if replace:
+        xml = vm_dumpxml(vm, persistent=True)
+        if xml is None:
+            log(f"could not read the configuration of {vm}")
+            return 1
+        new_xml, mac, original = replace_extra_nic_with_primary(xml)
+        if new_xml is None:
+            log(f"{vm} has no primary network card to convert")
+            return 1
+        if _define_vm_xml(vm, new_xml) != 0:
+            return 1
+        remember_nic_backup(vm, original)
+        log(
+            f"moved {vm}'s bridge onto its main network card "
+            f"(MAC {mac or 'auto'}) and removed the extra one"
+        )
+        if running:
+            log("restart the VM so the change takes effect")
         return 0
 
-    running = vm_running(vm)
-    # If the NIC exists only in the running domain (e.g. someone hot-plugged
-    # it with --live), save it to the config instead of adding a second one.
-    live_only = running and vm_has_ethernet_nic(vm, persistent=False)
+    if vm_has_ethernet_nic(vm, persistent=True):
+        log(f"{vm} already has a bridged NIC -- nothing to change")
+        return 0
 
+    xml = vm_dumpxml(vm, persistent=True)
+    if xml is not None:
+        new_xml, mac, original = convert_nic_to_ethernet(xml)
+        if new_xml is not None:
+            if _define_vm_xml(vm, new_xml) != 0:
+                return 1
+            remember_nic_backup(vm, original)
+            log(
+                f"switched {vm}'s main network card (MAC {mac or 'auto'}) "
+                "to the Wi-Fi bridge -- no second NIC needed"
+            )
+            if running:
+                log(
+                    "the running VM keeps its current card; the bridge takes "
+                    "over its tap now -- restart it if it keeps the old address"
+                )
+            return 0
+
+    # No network card at all: add one, as before.
     handle = tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False)
     handle.write(NIC_XML)
     handle.close()
     try:
         command = ["attach-device", vm, handle.name, "--config"]
-        if running and not live_only:
+        if running:
             command.append("--live")
         result = virsh(command)
         if result.returncode != 0:
@@ -1913,13 +2221,33 @@ def add_nic_to_vm(vm: str) -> int:
         except OSError:
             pass
 
-    if live_only:
-        log(f"saved the existing NIC on {vm} so it survives a restart")
-    else:
-        log(f"added an unbridged NIC to {vm} (persists across restarts)")
-        if not running:
-            log("the bridge attaches automatically once you start the VM")
+    log(f"added an unbridged NIC to {vm} (persists across restarts)")
+    if not running:
+        log("the bridge attaches automatically once you start the VM")
     return 0
+
+
+def restore_nic_from_backup(vm: str) -> bool:
+    """Put back the network card the VM had before `enable` converted it."""
+    backups = load_nic_backups()
+    original = backups.get(vm)
+    if not original:
+        return False
+    xml = vm_dumpxml(vm, persistent=True)
+    if xml is None:
+        return False
+    new_xml = restore_nic_xml(xml, original)
+    if new_xml is None:
+        log(f"could not find the converted NIC on {vm}; leaving it alone")
+        forget_nic_backup(vm)
+        return False
+    if _define_vm_xml(vm, new_xml) != 0:
+        return False
+    forget_nic_backup(vm)
+    log(f"restored {vm}'s original network card")
+    if vm_running(vm) and vm_has_ethernet_nic(vm, persistent=False):
+        log(f"restart {vm} so its card reconnects to the original network")
+    return True
 
 
 def detach_network_nics(vm: str) -> int:
@@ -2038,6 +2366,8 @@ def cmd_uninstall(args) -> int:
     enabled = parse_vms(cfg["vms"])
 
     subprocess.run(["systemctl", "disable", "--now", "kvm-bridge-wifi"], check=False)
+    for vm in list(load_nic_backups()):
+        restore_nic_from_backup(vm)
     for path in (UNIT_PATH, BIN_PATH, GUI_BIN_PATH, TUI_BIN_PATH, DESKTOP_PATH):
         try:
             os.unlink(path)
@@ -2052,7 +2382,7 @@ def cmd_uninstall(args) -> int:
         )
 
     if args.purge:
-        for path in (args.config, STATE_PATH, INSTALL_DIR):
+        for path in (args.config, STATE_PATH, NIC_BACKUP_PATH, INSTALL_DIR):
             try:
                 if os.path.isdir(path):
                     shutil.rmtree(path, ignore_errors=True)
@@ -2067,17 +2397,19 @@ def cmd_uninstall(args) -> int:
         log("run again with --purge to remove those too.")
 
     if enabled:
-        log("")
-        log("note: these VMs still have the extra network card:")
-        for vm in enabled:
-            log(f"  {vm}   (remove it in virt-manager, or with virsh)")
+        remaining = [vm for vm in enabled if vm_exists(vm) and vm_has_ethernet_nic(vm)]
+        if remaining:
+            log("")
+            log("note: these VMs still have a bridged network card:")
+            for vm in remaining:
+                log(f"  {vm}   (restore it in virt-manager, or with virsh)")
     return 0
 
 
 def cmd_setup_vm(args) -> int:
     if not require_root():
         return 1
-    return add_nic_to_vm(args.vm)
+    return add_nic_to_vm(args.vm, replace=getattr(args, "replace", False))
 
 
 def _apply_service(enabled: list[str]) -> int:
@@ -2168,6 +2500,7 @@ def cmd_prune(args) -> int:
     store = StateStore(STATE_PATH)
     for vm in stale:
         store.remove(vm)
+        forget_nic_backup(vm)
 
     if _apply_service(remaining) != 0:
         return 1
@@ -2191,11 +2524,16 @@ def cmd_disable(args) -> int:
     else:
         enabled = []
 
+    before = parse_vms(cfg["vms"])
+    disabled = [args.vm] if getattr(args, "vm", None) else before
     cfg["vms"] = join_vms(enabled)
     write_config(cfg, args.config)
 
     if _apply_service(enabled) != 0:
         return 1
+
+    for vm in disabled:
+        restore_nic_from_backup(vm)
 
     if enabled:
         log(f"disabled {args.vm}; still active: {', '.join(enabled)}")
@@ -2350,24 +2688,29 @@ def cmd_run(args) -> int:
 
     for vm in pending:
         if not vm_has_ethernet_nic(vm):
-            log(f"{vm} has no unbridged NIC -- add one with:")
+            log(f"{vm} is not set up for bridging yet -- convert its NIC with:")
             log(f"  sudo kvm-bridge-wifi setup-vm {vm}")
 
     if not bridges and not pending:
         log("nothing to bridge")
         return 1
 
-    def _bye(*_args):
+    def _shutdown() -> None:
         stopping.set()
         with bridge_lock:
             current = list(bridges)
         for bridge in current:
             bridge.stop()
+
+    def _on_signal(*_args):
+        _shutdown()
         sys.exit(0)
 
-    signal.signal(signal.SIGTERM, _bye)
-    signal.signal(signal.SIGINT, _bye)
-    atexit.register(_bye)
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    # atexit callbacks must not call sys.exit(): it raises SystemExit inside
+    # interpreter shutdown and produces a noisy traceback on every stop.
+    atexit.register(_shutdown)
 
     def watch() -> None:
         """Start bridging a VM as soon as its tap appears, and re-arm it if
@@ -2506,7 +2849,7 @@ def cmd_doctor(args) -> int:
     for vm in vms:
         check(f"domain {vm} exists", vm_exists(vm), "sudo virsh list --all")
         check(
-            f"{vm} has a persistent unbridged NIC",
+            f"{vm} has a persistent bridged NIC",
             vm_has_ethernet_nic(vm, persistent=True),
             f"run: sudo kvm-bridge-wifi setup-vm {vm}",
         )
@@ -2515,14 +2858,15 @@ def cmd_doctor(args) -> int:
             check(f"{vm} tap {tap or '(none)'} exists", bool(tap) and if_exists(tap))
 
             # A live tap that has never carried a packet means the guest
-            # never brought its second NIC up.  That is a guest problem, not
-            # a bridge problem, so report it as such.
+            # never brought its network card up.  That is a guest problem,
+            # not a bridge problem, so report it as such.
             if tap and if_exists(tap) and tap_rx_packets(tap) == 0:
                 print(f"[!!] {vm} has sent nothing through {tap}")
-                print("     -> the guest's second NIC is probably down or has no")
-                print("        DHCP client.  Inside the guest:")
+                print("     -> the guest's network card is down or has no DHCP client.")
+                print("        Inside the guest:")
                 print("          ip link set <iface> up")
-                print("          dhclient <iface>      (or configure netplan)")
+                print("          udhcpc -i <iface>   (Alpine; or run setup-alpine)")
+                print("          dhclient <iface>    (Debian/Ubuntu)")
                 problems += 1
         else:
             print(f"[--] {vm} is not running (the tap appears when it starts)")
@@ -2550,8 +2894,15 @@ def main(argv: list[str]) -> int:
     p_install.add_argument("--uplink", help="Wi-Fi interface (default: auto-detect)")
     p_install.add_argument("--config", default=CONFIG_PATH)
 
-    p_setup = sub.add_parser("setup-vm", help="add an unbridged NIC to a domain")
+    p_setup = sub.add_parser(
+        "setup-vm", help="set up a domain's main NIC for Wi-Fi bridging"
+    )
     p_setup.add_argument("vm")
+    p_setup.add_argument(
+        "--replace",
+        action="store_true",
+        help="move bridging from an old extra NIC onto the VM's main NIC",
+    )
 
     p_enable = sub.add_parser(
         "enable", help="bridge one VM and start the service (used by the GUI)"

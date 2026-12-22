@@ -41,6 +41,9 @@ ping -c3 <your-router>
 curl -sI https://debian.org
 ```
 
+Alpine live media needs `setup-alpine` or `ip link set eth0 up; udhcpc -i eth0`
+inside the guest first, since it boots with networking disabled.
+
 ## What to include in a bug report
 
 * host distro and kernel version (`uname -r`)

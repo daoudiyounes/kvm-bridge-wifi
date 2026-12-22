@@ -162,6 +162,104 @@ def test_vm_has_ethernet_nic(monkeypatch):
     assert kvm_bridge_wifi.vm_has_ethernet_nic("vm") is True
 
 
+SAMPLE_DOMAIN_XML = """<domain type='kvm'>
+  <name>guest</name>
+  <devices>
+    <interface type='network'>
+      <mac address='52:54:00:f2:19:f6'/>
+      <source network='default'/>
+      <model type='virtio'/>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+    </interface>
+    <interface type='network'>
+      <mac address='52:54:00:11:22:33'/>
+      <source network='isolated'/>
+      <model type='virtio'/>
+    </interface>
+  </devices>
+</domain>
+"""
+
+
+def test_convert_nic_to_ethernet_preserves_identity():
+    xml, mac, original = kvm_bridge_wifi.convert_nic_to_ethernet(SAMPLE_DOMAIN_XML)
+    assert mac == "52:54:00:f2:19:f6"
+    assert original is not None
+    assert "default" in original
+
+    root = kvm_bridge_wifi.ET.fromstring(xml)
+    ifaces = root.findall("./devices/interface")
+    assert ifaces[0].get("type") == "ethernet"
+    assert ifaces[0].find("source") is None
+    assert ifaces[0].find("model").get("type") == "virtio"
+    assert ifaces[0].find("mac").get("address") == "52:54:00:f2:19:f6"
+    assert ifaces[0].find("address").get("slot") == "0x00"
+    # The second NIC is left alone.
+    assert ifaces[1].get("type") == "network"
+
+
+def test_convert_nic_none_when_only_ethernet():
+    xml = SAMPLE_DOMAIN_XML.replace("type='network'", "type='ethernet'")
+    assert kvm_bridge_wifi.convert_nic_to_ethernet(xml) == (None, None, None)
+
+
+def test_restore_nic_xml_roundtrip():
+    xml, _mac, original = kvm_bridge_wifi.convert_nic_to_ethernet(SAMPLE_DOMAIN_XML)
+    restored = kvm_bridge_wifi.restore_nic_xml(xml, original)
+    root = kvm_bridge_wifi.ET.fromstring(restored)
+    iface = root.findall("./devices/interface")[0]
+    assert iface.get("type") == "network"
+    assert iface.find("source").get("network") == "default"
+    assert iface.find("mac").get("address") == "52:54:00:f2:19:f6"
+
+
+def test_replace_extra_nic_with_primary():
+    extra = ("<interface type='ethernet'>"
+             "<mac address='52:54:00:aa:bb:cc'/></interface>")
+    xml = SAMPLE_DOMAIN_XML.replace("</devices>", extra + "</devices>")
+    new_xml, mac, original = kvm_bridge_wifi.replace_extra_nic_with_primary(xml)
+    assert mac == "52:54:00:f2:19:f6"
+    assert "default" in original
+    root = kvm_bridge_wifi.ET.fromstring(new_xml)
+    ifaces = root.findall("./devices/interface")
+    assert len(ifaces) == 2
+    assert ifaces[0].get("type") == "ethernet"
+    assert ifaces[1].get("type") == "network"
+    assert all(
+        (i.find("mac").get("address") != "52:54:00:aa:bb:cc") for i in ifaces
+    )
+
+
+def test_tap_for_vm_adopts_converted_running_nic(monkeypatch):
+    listing = (
+        " Interface   Type       Source    Model    MAC\n"
+        " vnet0       network    default   virtio   52:54:00:f2:19:f6\n"
+    )
+    inactive = ("<domain><devices><interface type='ethernet'>"
+                "<mac address='52:54:00:f2:19:f6'/></interface></devices></domain>")
+
+    class Result:
+        returncode = 0
+        stderr = ""
+
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    calls = []
+
+    def fake_virsh(args, **kwargs):
+        calls.append(args)
+        if args[0] == "domiflist":
+            return Result(listing)
+        if args[0] == "dumpxml":
+            return Result(inactive)
+        return Result("")
+
+    monkeypatch.setattr(kvm_bridge_wifi, "virsh", fake_virsh)
+    assert kvm_bridge_wifi.tap_for_vm("vm") == "vnet0"
+    assert any(c[0] == "dumpxml" for c in calls)
+
+
 def test_detect_uplink_prefers_wireless(monkeypatch, tmp_path):
     class Result:
         returncode = 0

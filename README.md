@@ -20,7 +20,7 @@ router changes, no `br0`.
 Two commands, no VM name to remember:
 
 ```bash
-git clone https://github.com/younesdaoudi/kvm-bridge-wifi
+git clone https://github.com/daoudiyounes/kvm-bridge-wifi
 cd kvm-bridge-wifi
 sudo ./install.sh
 ```
@@ -41,7 +41,7 @@ Three ways, in order of how much they give you.
 ### 1. Clone and run the installer — recommended
 
 ```bash
-git clone https://github.com/younesdaoudi/kvm-bridge-wifi
+git clone https://github.com/daoudiyounes/kvm-bridge-wifi
 cd kvm-bridge-wifi
 sudo ./install.sh
 ```
@@ -60,7 +60,7 @@ sudo ./install.sh
 ### 2. pip or pipx
 
 ```bash
-pipx install git+https://github.com/younesdaoudi/kvm-bridge-wifi
+pipx install git+https://github.com/daoudiyounes/kvm-bridge-wifi
 sudo kvm-bridge-wifi install
 ```
 
@@ -94,12 +94,16 @@ So you know what you are agreeing to:
 | `/etc/systemd/system/kvm-bridge-wifi.service` | starts automatically |
 | `/etc/kvm-bridge-wifi/kvm-bridge-wifi.conf` | your settings |
 | `/var/lib/kvm-bridge-wifi/state.json` | learned guest addresses |
+| `/var/lib/kvm-bridge-wifi/nics.json` | original NIC definitions, so disable/uninstall can restore them |
 | `/usr/share/applications/kvm-bridge-wifi.desktop` | the menu entry |
 | adds you to the `libvirt` group | so `virsh` needs no password |
-| adds a `type='ethernet'` NIC to the VMs you enable | the tap to bridge |
+| converts the main NIC of the VMs you enable to `type='ethernet'` | the tap to bridge; MAC, model and PCI address are preserved |
 
-`sudo kvm-bridge-wifi uninstall --purge` reverses all of it, except the extra
-VM NICs — it prints which VMs still have one.
+`sudo kvm-bridge-wifi disable` restores a converted NIC to its original
+libvirt network, and `sudo kvm-bridge-wifi uninstall` does the same before
+removing the service. `--purge` reverses all of it; if a VM was changed by an
+older version or by hand, uninstall prints which ones still have a bridged
+card.
 
 ### Upgrading
 
@@ -137,9 +141,11 @@ application menu and you get every VM with its own **Enable** button:
 
 Click **Enable** next to a VM and it:
 
-1. adds the unbridged network card to that VM (persistently),
+1. switches that VM's main network card to a direct bridge tap
+   (persistently, keeping its MAC and PCI address — no second NIC to
+   configure inside the guest),
 2. adds it to the bridged list,
-3. starts the service.
+3. starts the service (a running VM's existing tap is taken over live).
 
 The button turns into **Disable**. Each VM is independent — enable two and
 both are bridged at once. You will be asked for your password once per
@@ -321,10 +327,14 @@ re-run the installer to switch the menu entry to the window.
 
 ## How it works, step by step
 
-1. **Enabling a VM** gives it an extra network card of type `ethernet` — an
-   unbridged tap that libvirt creates. In virt-manager this shows up as
-   **"Generic ethernet connection"**. It goes into the VM's *persistent*
-   config, so it survives restarts.
+1. **Enabling a VM** converts its main network card to `type='ethernet'` —
+   a direct tap that libvirt creates. In virt-manager this shows up as
+   **"Generic ethernet connection"**. The MAC, model and PCI address stay
+   the same, so the guest keeps using the interface it already configures
+   (usually `eth0`). That is why it works with any OS, not only guests whose
+   second NIC was set up by hand. If the VM had no NIC at all, one is added.
+   The original card definition is saved in `nics.json` so disabling or
+   uninstalling puts it back.
 2. **A systemd service** starts `kvm-bridge-wifi`, which waits for each enabled
    VM's tap to appear. VMs that are not running are simply waited for.
 3. The bridge **learns** each guest's MAC and IP from the traffic it sees,
@@ -334,6 +344,10 @@ re-run the installer to switch the menu entry to the window.
    the moment they start, and puts them back on the list if they stop again.
    A shut-down VM never holds up the others — every enabled VM is checked on
    its own.
+6. If you enable a **running** VM, its old libvirt-network tap is detached
+   from `virbr0` and handed to the bridge live — no reboot needed. If the
+   guest keeps its old `192.168.122.x` lease, renew it inside the guest or
+   reboot the VM once; from then on every boot uses the bridged card.
 
 Nothing is permanently changed about your host's networking. No `br0`, no
 `iptables` rules, no changes to `/etc/network/interfaces`.
@@ -348,9 +362,12 @@ hardware dialog. If you do look at it:
 * The correct entry is **Network source → Generic ethernet connection**.
 * **Do not** pick "Bridge device" — that needs a real Linux bridge on a
   wired interface and will not work over Wi-Fi.
-* You will see **two** NICs if your VM already had a NAT one. That is fine:
-  the NAT NIC keeps working for internet access, and the new one gives the VM
-  a presence on your LAN.
+* You will see **one** NIC: the VM's existing card is converted in place,
+  with the same MAC, model and PCI slot. There is no extra card for the
+  guest to configure.
+* Upgrading from an older version that added a second `ethernet` NIC? Run
+  `sudo kvm-bridge-wifi setup-vm NAME --replace` to move bridging onto the
+  main card and remove the extra one (restart the VM afterwards).
 
 ---
 
@@ -363,7 +380,8 @@ sudo kvm-bridge-wifi disable --vm NAME    # stop bridging this VM
 sudo kvm-bridge-wifi disable              # stop bridging everything
 sudo kvm-bridge-wifi status               # what is happening right now
 sudo kvm-bridge-wifi doctor               # check for common problems
-sudo kvm-bridge-wifi setup-vm NAME        # only add the NIC to a VM
+sudo kvm-bridge-wifi setup-vm NAME        # convert a VM's main NIC only
+sudo kvm-bridge-wifi setup-vm NAME --replace  # migrate an old extra-NIC setup
 sudo kvm-bridge-wifi run                  # foreground mode (systemd runs this)
 sudo kvm-bridge-wifi prune                # forget VMs deleted from libvirt
 sudo kvm-bridge-wifi uninstall            # remove the service and menu entry
@@ -422,27 +440,46 @@ tells you exactly which step is stuck:
 | `starting` | VM is booting; the tap appears shortly |
 | `no-nic` | the VM has no bridged NIC yet — `sudo kvm-bridge-wifi setup-vm NAME` |
 | `deleted` | the VM no longer exists — `sudo kvm-bridge-wifi prune` |
-| `guest-nic-down` | **the guest never configured its second NIC** |
+| `guest-nic-down` | **the guest's network card is down or it has no DHCP client** |
 | `no-lease` | traffic flows but no DHCP — check AP client isolation |
 
-**`guest-nic-down` is by far the most common.** The bridge is working
-perfectly; the guest simply never brought the new network card up. Most cloud
-images (Ubuntu, Debian cloud, Fedora cloud) only configure their **first**
-interface, so the card you added sits there unused.
+Because the VM's main card is bridged, an installed guest that already does
+DHCP on its first interface normally works without any guest-side config.
+`guest-nic-down` means the guest itself never brought that card up — most
+often a live ISO that has not been configured yet.
 
-Fix it **inside the guest**:
+**Alpine live media** boots with networking completely off, so nothing gets
+a lease until you configure it. Either run the interactive setup:
+
+```sh
+setup-alpine        # choose eth0 and DHCP; eth0 is now the bridged card
+```
+
+or, for a quick test in the live session:
+
+```sh
+ip link set eth0 up
+udhcpc -i eth0
+```
+
+The VM should then show an address like `192.168.1.x`. For an installed
+Alpine system, the `auto eth0 / iface eth0 inet dhcp` stanza that
+`setup-alpine` writes makes this permanent.
+
+For other guests, bring the card up and request a lease inside the guest:
 
 ```bash
 # quick test — not persistent
-sudo ip link set enp7s0 up
-sudo dhclient enp7s0
+sudo ip link set eth0 up
+sudo dhclient eth0          # Debian / Ubuntu
+# Alpine: sudo udhcpc -i eth0
 
 # Ubuntu / Debian cloud images (persistent)
 sudo tee /etc/netplan/60-kvm-bridge.yaml >/dev/null <<'EOF'
 network:
   version: 2
   ethernets:
-    enp7s0:
+    eth0:
       dhcp4: true
       optional: true
 EOF
@@ -450,8 +487,7 @@ sudo chmod 600 /etc/netplan/60-kvm-bridge.yaml
 sudo netplan apply
 ```
 
-Replace `enp7s0` with the guest's second interface name — `ip -br a` inside
-the guest shows it (it is usually the one with no address).
+Replace `eth0` with the interface name shown by `ip -br a` inside the guest.
 
 > netplan silently ignores files that other users can read, so the
 > `chmod 600` is required, not optional.
@@ -459,7 +495,7 @@ the guest shows it (it is usually the one with no address).
 On a NetworkManager guest instead:
 
 ```bash
-sudo nmcli connection add type ethernet ifname enp7s0 con-name lan ipv4.method auto
+sudo nmcli connection add type ethernet ifname eth0 con-name lan ipv4.method auto
 sudo nmcli connection up lan
 ```
 
@@ -550,6 +586,9 @@ card, driver and access point.
 | Guest | Parrot Security 7.4, virtio NIC |
 | Result | DHCP lease, LAN + internet, DNS, HTTPS, 5 MB download, host→guest |
 | Multiple VMs | **two VMs bridged at once**, each with its own LAN address and route |
+| Host re-test | Ubuntu 24.04.5, kernel 7.0.0, same Realtek Wi-Fi |
+| Guest re-test | Alpine Linux 3.25 live, virtio NIC (main NIC converted) |
+| Result re-test | `udhcpc` lease 192.168.1.34, host→guest ping; live takeover of a running NAT tap verified |
 
 **Not yet verified:** other Wi-Fi drivers, enterprise/captive networks,
 IPv6-only networks, non-virtio NIC models, other distributions.

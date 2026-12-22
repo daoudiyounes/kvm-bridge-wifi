@@ -143,7 +143,7 @@ launch_gui() {
 
 launch_gui
 
-cat <<EOF
+cat <<'EOF'
 
 Done.
 
@@ -156,7 +156,11 @@ Pick a VM in the window and press Enable.  Inside the guest you should then
 get an address from your real router -- the same subnet as the host -- instead
 of 192.168.122.x.
 
-In virt-manager the extra NIC shows up as "Generic ethernet connection".
-Do not change it to "Bridge device"; that needs a real bridge on a wired
-link and will not work over Wi-Fi.
+Your VM keeps its existing network card: it is converted to "Generic
+ethernet connection" in place, so the guest keeps using eth0 without any
+second-NIC setup.  Do not change it to "Bridge device"; that needs a real
+bridge on a wired link and will not work over Wi-Fi.
+
+Alpine live media boots with networking off.  Inside the guest run
+`setup-alpine` (or `ip link set eth0 up; udhcpc -i eth0`) to get a lease.
 EOF

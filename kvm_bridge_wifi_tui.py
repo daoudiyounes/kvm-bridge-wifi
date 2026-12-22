@@ -262,7 +262,7 @@ def draw(stdscr, selected: int, message: str) -> None:
                     name, None if tap == "-" else tap, ip_list
                 )
                 if kind == "guest-nic-down":
-                    address = "guest 2nd NIC down / no DHCP"
+                    address = "guest NIC down / no DHCP client"
                 elif kind == "stopped":
                     address = "waiting for the VM to start"
                 else:
